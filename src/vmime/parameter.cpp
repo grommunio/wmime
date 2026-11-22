@@ -33,6 +33,8 @@
 #include "vmime/utility/stringUtils.hpp"
 #include "vmime/utility/details/classicOStringStream.hpp"
 
+#include <algorithm>
+
 
 namespace vmime {
 
@@ -290,15 +292,26 @@ void parameter::parse(
 }
 
 
+// Whether "c" cannot be written as is in a parameter value: control characters
+// other than tab are not allowed in a quoted-string (RFC 5322, section 3.2.4),
+// and CR or LF would end the header field
+static bool isControlOtherThanTab(const char_t c) {
+
+	return parserHelpers::isControl(c) && c != '\t';
+}
+
+
 // Flags to generate a parameter value as a word: RFC 2047 encoded
 // words only if they are needed, else folded at white-space
 static int getWordFlags(const generationContext& ctx, const word& value) {
 
 	const string& buffer = value.getBuffer();
 
-	// Quotes and backslashes are not escaped in an unencoded word
+	// Quotes and backslashes are not escaped in an unencoded word, nor
+	// control characters
 	if (wordEncoder::isEncodingNeeded(ctx, buffer, value.getCharset(), value.getLanguage()) ||
-	    buffer.find_first_of("\"\\") != string::npos) {
+	    buffer.find_first_of("\"\\") != string::npos ||
+	    std::find_if(buffer.begin(), buffer.end(), isControlOtherThanTab) != buffer.end()) {
 
 		return text::FORCE_ENCODING;
 	}
@@ -469,7 +482,8 @@ void parameter::generateImpl(
 
 			default:
 
-				if (!parserHelpers::isAscii(value[i])) {
+				// 8-bit and control characters cannot be written as is
+				if (!parserHelpers::isAscii(value[i]) || isControlOtherThanTab(value[i])) {
 					needQuotedPrintable = true;
 					needQuoting = true;
 				}
@@ -547,28 +561,39 @@ void parameter::generateImpl(
 
 	} else {
 
-		// Do not chop off this value, but just add the complete name as one header line.
-		for (size_t i = 0, n = value.length(), curValueLength = 0 ;
-		     i < n && curValueLength < valueLength ; ++i) {
+		string plainValue;
+
+		for (size_t i = 0 ; i < value.length() ; ++i) {
 
 			const char_t c = value[i];
 
 			if (/* needQuoting && */ (c == '"' || c == '\\')) {  // 'needQuoting' is implicit
 
-				sevenBitStream << '\\' << value[i];  // escape 'x' with '\x'
-				pos += 2;
+				plainValue += '\\';  // escape 'x' with '\x'
+				plainValue += c;
 
-			} else if (parserHelpers::isAscii(c)) {
+			} else if (parserHelpers::isAscii(c) && !isControlOtherThanTab(c)) {
 
-				sevenBitStream << value[i];
-				++pos;
-				++curValueLength;
+				plainValue += c;
 
 			} else {
 
 				extended = true;
 			}
 		}
+
+		// Do not chop off a value which does not fit on the line (in the
+		// NO_ENCODING mode), but fold it at white-space in the quoted-string
+		// (RFC 5322, section 3.2.4), or write it on a longer line
+		if (cutValue) {
+
+			plainValue = generateWordValue(
+				ctx, word(plainValue, charsets::US_ASCII), text::FORCE_NO_ENCODING, pos
+			);
+		}
+
+		sevenBitStream << plainValue;
+		pos = positionAfter(plainValue, pos);
 
 	} // !needQuotedPrintable
 
@@ -742,9 +767,10 @@ size_t parameter::getGeneratedSize(const generationContext& ctx) {
 
 	// Compute generated length in the very worst case
 
-	// Non-encoded parameter + value (worst case: fold + quoting + escaping)
+	// Non-encoded parameter + value (worst case: fold + quoting + escaping,
+	// or white-space replaced with a fold)
 	size_t len = NEW_LINE_SEQUENCE.length() + name.length() + 1 /* = */ + 2 /* "" */
-		+ valueLength * 2 + 1 /* ; */;
+		+ valueLength * 3 + 1 /* ; */;
 
 	generationContext::EncodedParameterValueModes
 		genMode = ctx.getEncodedParameterValueMode();
